@@ -8,6 +8,7 @@ import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -58,9 +59,12 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Birinchi kirishni tekshirish
+        // Birinchi kirishni va ekran ustidan chiqarish ruxsatini tekshirish
         val prefs = getSharedPreferences("task_alarm_prefs", Context.MODE_PRIVATE)
         val isFirstRun = prefs.getBoolean("is_first_run", true)
+        val askedOverlayV3 = prefs.getBoolean("asked_overlay_v3", false)
+        val needsOverlay = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)
+        val shouldShowPermsOnStart = isFirstRun || (!askedOverlayV3 && needsOverlay)
 
         setContent {
             TaskAlarmTheme {
@@ -68,7 +72,7 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    var showPermissionsDialog by remember { mutableStateOf(isFirstRun) }
+                    var showPermissionsDialog by remember { mutableStateOf(shouldShowPermsOnStart) }
                     var showAddEditDialog by remember { mutableStateOf(false) }
                     var taskToEdit by remember { mutableStateOf<Task?>(null) }
                     var defaultRepeatMode by remember { mutableStateOf(RepeatMode.ONCE) }
@@ -112,7 +116,10 @@ class MainActivity : ComponentActivity() {
                         PermissionsDialog(
                             onDismiss = {
                                 showPermissionsDialog = false
-                                prefs.edit().putBoolean("is_first_run", false).apply()
+                                prefs.edit()
+                                    .putBoolean("is_first_run", false)
+                                    .putBoolean("asked_overlay_v3", true)
+                                    .apply()
                             },
                             onRequestNotificationPermission = {
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

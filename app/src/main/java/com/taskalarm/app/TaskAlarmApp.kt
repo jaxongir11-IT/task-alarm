@@ -16,13 +16,15 @@ class TaskAlarmApp : Application() {
     private fun createNotificationChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
-                "TASK_ALARM_CHANNEL_V1",
+                "TASK_ALARM_CHANNEL_V2",
                 "Vazifalar Budilnigi",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                description = "Budilnik jiringlaganda ko'rinadigan yuqori ustunlikdagi xabar"
+                description = "Budilnik jiringlaganda ko'rinadigan to'liq ekran xabari"
+                setSound(null, null)
+                enableVibration(false)
                 lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
-                setBypassDnd(true)
+                setBypassDnd(false)
             }
 
             val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager

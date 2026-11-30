@@ -3,30 +3,47 @@ package com.taskalarm.app.alarm
 import android.app.*
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.*
+import android.provider.Settings
 import android.util.Log
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.core.app.NotificationCompat
-import com.taskalarm.app.R
 import com.taskalarm.app.data.AppDatabase
 import com.taskalarm.app.data.RepeatMode
 import com.taskalarm.app.ui.screens.AlarmRingActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.*
 
 class AlarmService : Service() {
 
     private var mediaPlayer: MediaPlayer? = null
     private var vibrator: Vibrator? = null
     private val serviceScope = CoroutineScope(Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var windowManager: WindowManager? = null
+    private var overlayView: View? = null
 
     override fun onCreate() {
         super.onCreate()
+        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val vibratorManager = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
             vibratorManager.defaultVibrator
@@ -74,7 +91,7 @@ class AlarmService : Service() {
     ) {
         val channelId = createNotificationChannel()
 
-        // Ekran qulflangan bo'lsa ham ochiladigan to'liq ekran oynasi (Full-Screen Intent)
+        // To'liq ekranli budilnik oynasi uchun Intent
         val fullScreenIntent = Intent(this, AlarmRingActivity::class.java).apply {
             putExtra(AlarmReceiver.EXTRA_TASK_ID, taskId)
             putExtra(AlarmReceiver.EXTRA_TASK_TITLE, title)
@@ -83,7 +100,9 @@ class AlarmService : Service() {
             putExtra(AlarmReceiver.EXTRA_RINGTONE, ringtoneUriString)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                    Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                    Intent.FLAG_ACTIVITY_NO_USER_ACTION
         }
 
         val fullScreenPendingIntent = PendingIntent.getActivity(
@@ -93,7 +112,6 @@ class AlarmService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        // Tugmalar uchun Intentlar
         val completeIntent = Intent(this, AlarmService::class.java).apply {
             action = ACTION_COMPLETE_ALARM
             putExtra(AlarmReceiver.EXTRA_TASK_ID, taskId)
@@ -149,20 +167,237 @@ class AlarmService : Service() {
 
         startForeground(NOTIFICATION_ID, notification)
 
-        // Ovoz va vibratsiyani ishga tushirish
-        playAlarmSound(ringtoneUriString)
-        if (vibrate) {
+        // Telefon "Bezuk" (Ovozsiz / Vibratsiya / DND) rejimida bo'lsa ovozi chiqmasin!
+        if (shouldPlaySound()) {
+            playAlarmSound(ringtoneUriString)
+        } else {
+            Log.d("AlarmService", "Telefon ovozsiz (bezuk) rejimda — ovoz chalinmadi.")
+        }
+
+        if (shouldVibrate(vibrate)) {
             startVibration()
         }
 
-        // Agar vazifa takrorlanuvchi bo'lsa (Har kuni, Ish kunlari, Tanlangan kunlar), keyingi safar ham jiringlashi uchun rejalashtirish
-        scheduleNextOccurrenceIfRepeating(taskId)
-
-        // Shuningdek, ekran yoqiq bo'lsa yoki ba'zi modellarda intentni to'g'ridan-to'g'ri chaqirish
+        // 1. Activity'ni to'g'ridan-to'g'ri ochishga harakat qilish
         try {
             startActivity(fullScreenIntent)
         } catch (e: Exception) {
             Log.e("AlarmService", "Activity to'g'ridan-to'g'ri ochilmadi: ${e.message}")
+        }
+
+        // 2. Ekran ochiq paytda tizim Activity'ni bloklasa (Xiaomi/Samsung/Android 10+),
+        //    350ms dan keyin tekshirib, System Overlay orqali butun ekranni egallagan katta oynani chiqarish
+        mainHandler.postDelayed({
+            if (!AlarmRingActivity.isCurrentlyVisible && canDrawOverlaysSafely()) {
+                showFullScreenOverlay(taskId, title, desc)
+            }
+        }, 350)
+
+        scheduleNextOccurrenceIfRepeating(taskId)
+    }
+
+    private fun shouldPlaySound(): Boolean {
+        return try {
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+            val isNormalRinger = audioManager.ringerMode == AudioManager.RINGER_MODE_NORMAL
+            val isDndOff = notificationManager.currentInterruptionFilter == NotificationManager.INTERRUPTION_FILTER_ALL
+            val hasRingVolume = audioManager.getStreamVolume(AudioManager.STREAM_RING) > 0
+
+            isNormalRinger && isDndOff && hasRingVolume
+        } catch (e: Exception) {
+            true
+        }
+    }
+
+    private fun shouldVibrate(taskWantsVibration: Boolean): Boolean {
+        if (!taskWantsVibration) return false
+        return try {
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val isSilent = audioManager.ringerMode == AudioManager.RINGER_MODE_SILENT
+            val isDndActive = notificationManager.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL
+            !isSilent && !isDndActive
+        } catch (e: Exception) {
+            true
+        }
+    }
+
+    private fun canDrawOverlaysSafely(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            Settings.canDrawOverlays(this)
+        } else {
+            true
+        }
+    }
+
+    /**
+     * Ekran ochiq paytda ham telefon ekranini to'liq qoplab chiqadigan katta budilnik oynasi (Overlay)
+     */
+    private fun showFullScreenOverlay(taskId: Long, title: String, desc: String) {
+        if (overlayView != null) return
+        try {
+            val density = resources.displayMetrics.density
+            fun dp(value: Int): Int = (value * density).toInt()
+
+            val root = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(dp(24), dp(56), dp(24), dp(36))
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.TOP_BOTTOM,
+                    intArrayOf(
+                        Color.parseColor("#1E1B4B"),
+                        Color.parseColor("#0F172A"),
+                        Color.parseColor("#020617")
+                    )
+                )
+            }
+
+            // Vaqt
+            val currentTime = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+            val timeView = TextView(this).apply {
+                text = "⏰ $currentTime"
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 52f)
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER
+            }
+            root.addView(timeView)
+
+            val labelView = TextView(this).apply {
+                text = "VAZIFA VAQTI KELDI!"
+                setTextColor(Color.parseColor("#F59E0B"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                setPadding(0, dp(6), 0, dp(24))
+            }
+            root.addView(labelView)
+
+            // O'rta karta: Vazifa nomi va izohi
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(24), dp(28), dp(24), dp(28))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#1E293B"))
+                    cornerRadius = dp(24).toFloat()
+                    setStroke(dp(1), Color.parseColor("#4F46E5"))
+                }
+            }
+            val cardParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                weight = 1f
+                bottomMargin = dp(24)
+            }
+
+            val titleView = TextView(this).apply {
+                text = title
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f)
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER
+            }
+            card.addView(titleView)
+
+            if (desc.isNotBlank()) {
+                val descView = TextView(this).apply {
+                    text = desc
+                    setTextColor(Color.parseColor("#CBD5E1"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+                    gravity = Gravity.CENTER
+                    setPadding(0, dp(12), 0, 0)
+                }
+                card.addView(descView)
+            }
+            root.addView(card, cardParams)
+
+            // Tugmalar paneli
+            fun makeButton(textStr: String, bgColor: Int, strokeColor: Int? = null): Button {
+                return Button(this).apply {
+                    text = textStr
+                    setTextColor(Color.WHITE)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                    setTypeface(null, Typeface.BOLD)
+                    isAllCaps = false
+                    background = GradientDrawable().apply {
+                        setColor(bgColor)
+                        cornerRadius = dp(16).toFloat()
+                        if (strokeColor != null) setStroke(dp(1), strokeColor)
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        dp(56)
+                    ).apply {
+                        bottomMargin = dp(12)
+                    }
+                }
+            }
+
+            // 1. Bajarildi
+            val btnComplete = makeButton("✅  Bajarildi", Color.parseColor("#10B981"))
+            btnComplete.setOnClickListener { handleComplete(taskId) }
+            root.addView(btnComplete)
+
+            // 2. Snooze (5 daqiqa)
+            val btnSnooze = makeButton(
+                "⏳  5 daqiqaga kechiktirish (Snooze)",
+                Color.parseColor("#1E293B"),
+                Color.parseColor("#F59E0B")
+            )
+            btnSnooze.setOnClickListener { handleSnooze(taskId) }
+            root.addView(btnSnooze)
+
+            // 3. O'chirish
+            val btnDismiss = makeButton(
+                "✖  Budilnikni o'chirish",
+                Color.parseColor("#331E29"),
+                Color.parseColor("#EF4444")
+            ).apply {
+                setTextColor(Color.parseColor("#FCA5A5"))
+            }
+            btnDismiss.setOnClickListener { stopAlarm() }
+            root.addView(btnDismiss)
+
+            val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            } else {
+                @Suppress("DEPRECATION")
+                WindowManager.LayoutParams.TYPE_PHONE
+            }
+
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                layoutType,
+                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                        WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                        WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON,
+                PixelFormat.TRANSLUCENT
+            )
+
+            windowManager?.addView(root, params)
+            overlayView = root
+        } catch (e: Exception) {
+            Log.e("AlarmService", "Overlay ko'rsatishda xatolik: ${e.message}")
+        }
+    }
+
+    private fun removeFullScreenOverlay() {
+        mainHandler.post {
+            overlayView?.let { view ->
+                try {
+                    windowManager?.removeView(view)
+                } catch (e: Exception) {
+                    Log.e("AlarmService", "Overlay o'chirishda xatolik: ${e.message}")
+                }
+                overlayView = null
+            }
         }
     }
 
@@ -212,6 +447,8 @@ class AlarmService : Service() {
             Log.e("AlarmService", "MediaPlayer to'xtatish xatosi: ${e.message}")
         }
         vibrator?.cancel()
+        removeFullScreenOverlay()
+        AlarmRingActivity.closeIfOpen()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -242,7 +479,6 @@ class AlarmService : Service() {
                     if (task.repeatMode == RepeatMode.ONCE) {
                         db.taskDao().updateTask(task.copy(isCompleted = true, isEnabled = false))
                     } else {
-                        // Takrorlanuvchi vazifa uchun keyingi kun/hafta kunini faol qoldiramiz
                         val scheduler = AlarmScheduler(applicationContext)
                         val nextTime = scheduler.calculateNextTriggerTime(task)
                         val updatedTask = task.copy(triggerTimeMillis = nextTime, isEnabled = true)
@@ -269,17 +505,17 @@ class AlarmService : Service() {
     }
 
     private fun createNotificationChannel(): String {
-        val channelId = "TASK_ALARM_CHANNEL_V1"
+        val channelId = "TASK_ALARM_CHANNEL_V2"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val name = "Vazifalar Budilnigi Ovozli Xabari"
-            val descriptionText = "Budilnik jiringlaganda ko'rinadigan yuqori ustunlikdagi xabar"
+            val name = "Vazifalar Budilnigi Xabari"
+            val descriptionText = "Budilnik jiringlaganda ko'rinadigan to'liq ekran xabari"
             val importance = NotificationManager.IMPORTANCE_HIGH
             val channel = NotificationChannel(channelId, name, importance).apply {
                 description = descriptionText
-                setSound(null, null) // Servis o'zi USAGE_ALARM bilan chaladi
-                enableVibration(false) // Servis o'zi uzluksiz boshqaradi
+                setSound(null, null)
+                enableVibration(false)
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-                setBypassDnd(true) // "Bezovta qilinmasin" rejimini chetlab o'tish
+                setBypassDnd(false) // Telefon "Bezovta qilinmasin" (DND) rejimida ovoz chiqarmaydi
             }
             val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             notificationManager.createNotificationChannel(channel)
