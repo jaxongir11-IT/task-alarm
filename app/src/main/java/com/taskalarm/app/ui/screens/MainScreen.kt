@@ -20,6 +20,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.taskalarm.app.BuildConfig
 import com.taskalarm.app.data.RepeatMode
 import com.taskalarm.app.data.Task
 import com.taskalarm.app.ui.theme.*
@@ -33,9 +34,13 @@ fun MainScreen(
     viewModel: TaskViewModel,
     onAddTaskClick: (Int) -> Unit,
     onEditTaskClick: (Task) -> Unit,
-    onOpenPermissions: () -> Unit
+    onOpenPermissions: () -> Unit,
+    onExportBackup: () -> Unit,
+    onImportBackup: () -> Unit,
+    onCheckUpdate: () -> Unit
 ) {
     var selectedTabIndex by remember { mutableIntStateOf(0) }
+    var topMenuExpanded by remember { mutableStateOf(false) }
     val tabTitles = listOf("Bugungi", "Har kunlik", "Tanlangan kunlar", "Kelgusi", "Bajarilgan")
 
     val todayTasks by viewModel.todayTasks.collectAsState()
@@ -72,11 +77,19 @@ fun MainScreen(
                             )
                         }
                         Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = "Vazifalar Budilnigi",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 20.sp
-                        )
+                        Column {
+                            Text(
+                                text = "Vazifalar Budilnigi",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 19.sp
+                            )
+                            Text(
+                                text = "v${BuildConfig.VERSION_NAME}",
+                                fontSize = 11.sp,
+                                color = PrimaryIndigo,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
                 },
                 actions = {
@@ -86,6 +99,44 @@ fun MainScreen(
                             contentDescription = "Ruxsatlar",
                             tint = PrimaryIndigo
                         )
+                    }
+                    Box {
+                        IconButton(onClick = { topMenuExpanded = true }) {
+                            Icon(
+                                Icons.Default.MoreVert,
+                                contentDescription = "Qo'shimcha"
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = topMenuExpanded,
+                            onDismissRequest = { topMenuExpanded = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Zaxira nusxa saqlash") },
+                                leadingIcon = { Icon(Icons.Default.Save, contentDescription = null) },
+                                onClick = {
+                                    topMenuExpanded = false
+                                    onExportBackup()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Zaxiradan tiklash") },
+                                leadingIcon = { Icon(Icons.Default.FolderOpen, contentDescription = null) },
+                                onClick = {
+                                    topMenuExpanded = false
+                                    onImportBackup()
+                                }
+                            )
+                            Divider()
+                            DropdownMenuItem(
+                                text = { Text("Yangilanishni tekshirish") },
+                                leadingIcon = { Icon(Icons.Default.SystemUpdate, contentDescription = null, tint = PrimaryIndigo) },
+                                onClick = {
+                                    topMenuExpanded = false
+                                    onCheckUpdate()
+                                }
+                            )
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(

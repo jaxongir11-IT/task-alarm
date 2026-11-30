@@ -7,6 +7,7 @@ import com.taskalarm.app.alarm.AlarmScheduler
 import com.taskalarm.app.data.AppDatabase
 import com.taskalarm.app.data.RepeatMode
 import com.taskalarm.app.data.Task
+import com.taskalarm.app.data.TaskBackupHelper
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import java.util.Calendar
@@ -132,6 +133,36 @@ class TaskViewModel(application: Application) : AndroidViewModel(application) {
 
     fun getNextTriggerMillis(task: Task): Long {
         return alarmScheduler.calculateNextTriggerTime(task)
+    }
+
+    fun exportBackupJson(): String {
+        return TaskBackupHelper.exportToJson(allTasks.value)
+    }
+
+    fun importBackupJson(json: String, onResult: (Int) -> Unit) {
+        viewModelScope.launch {
+            try {
+                val imported = TaskBackupHelper.importFromJson(json)
+                var count = 0
+                for (t in imported) {
+                    val nextTrigger = if (t.repeatMode != RepeatMode.ONCE) {
+                        alarmScheduler.calculateNextTriggerTime(t)
+                    } else {
+                        t.triggerTimeMillis
+                    }
+                    val prepared = t.copy(id = 0, triggerTimeMillis = nextTrigger)
+                    val newId = taskDao.insertTask(prepared)
+                    val saved = prepared.copy(id = newId)
+                    if (saved.isEnabled && !saved.isCompleted) {
+                        alarmScheduler.schedule(saved)
+                    }
+                    count++
+                }
+                onResult(count)
+            } catch (_: Exception) {
+                onResult(-1)
+            }
+        }
     }
 
     companion object {
