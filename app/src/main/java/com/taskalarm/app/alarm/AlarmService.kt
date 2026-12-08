@@ -1,8 +1,11 @@
 package com.taskalarm.app.alarm
 
 import android.app.*
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.database.ContentObserver
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
@@ -17,12 +20,14 @@ import android.provider.Settings
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.taskalarm.app.data.AppDatabase
 import com.taskalarm.app.data.RepeatMode
 import com.taskalarm.app.ui.screens.AlarmRingActivity
@@ -40,6 +45,22 @@ class AlarmService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var windowManager: WindowManager? = null
     private var overlayView: View? = null
+    private var overlayParams: WindowManager.LayoutParams? = null
+    private var overlayMuteBadgeView: TextView? = null
+    private var pendingOverlayRunnable: Runnable? = null
+
+    private var currentTaskId: Long = -1L
+    private var currentTitle: String = "Vazifa eslatmasi"
+    private var currentDesc: String = ""
+
+    private var hardwareControlReceiver: BroadcastReceiver? = null
+    private var volumeContentObserver: ContentObserver? = null
+    private val lastObservedVolumes = mutableMapOf<Int, Int>()
+    private val trackedVolumeStreams = intArrayOf(
+        AudioManager.STREAM_ALARM,
+        AudioManager.STREAM_RING,
+        AudioManager.STREAM_MUSIC
+    )
 
     override fun onCreate() {
         super.onCreate()
@@ -66,6 +87,9 @@ class AlarmService : Service() {
 
                 startForegroundAlarm(taskId, title, desc, vibrate, ringtoneUri)
             }
+            ACTION_MUTE_ALARM -> {
+                muteAlarmAudio("Ovoz pasaytirish tugmasi")
+            }
             ACTION_STOP_ALARM -> {
                 stopAlarm()
             }
@@ -89,10 +113,69 @@ class AlarmService : Service() {
         vibrate: Boolean,
         ringtoneUriString: String
     ) {
-        val channelId = createNotificationChannel()
+        currentTaskId = taskId
+        currentTitle = title
+        currentDesc = desc
+        isRingingActive = true
+        isAudioMuted = false
+        AlarmRingActivity.syncMutedState(false)
 
-        // To'liq ekranli budilnik oynasi uchun Intent
-        val fullScreenIntent = Intent(this, AlarmRingActivity::class.java).apply {
+        pendingOverlayRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingOverlayRunnable = null
+        removeFullScreenOverlayImmediate()
+
+        val notification = buildAlarmNotification(
+            taskId = taskId,
+            title = title,
+            desc = desc,
+            isMuted = false
+        )
+
+        startForeground(NOTIFICATION_ID, notification)
+
+        // Telefon "Bezuk" (Ovozsiz / Vibratsiya / DND) rejimida bo'lsa ovozi chiqmasin!
+        if (shouldPlaySound()) {
+            playAlarmSound(ringtoneUriString)
+        } else {
+            Log.d("AlarmService", "Telefon ovozsiz (bezuk) rejimda — ovoz chalinmadi.")
+        }
+
+        if (shouldVibrate(vibrate)) {
+            startVibration()
+        }
+
+        // Ovoz pasaytirish (Volume Down) va Quvvat (Power / Screen Off) tugmalarini kuzatish
+        registerHardwareButtonListeners()
+
+        // 1. Activity'ni to'g'ridan-to'g'ri ochishga harakat qilish
+        val fullScreenIntent = createFullScreenIntent(taskId, title, desc, ringtoneUriString, vibrate)
+        try {
+            startActivity(fullScreenIntent)
+        } catch (e: Exception) {
+            Log.e("AlarmService", "Activity to'g'ridan-to'g'ri ochilmadi: ${e.message}")
+        }
+
+        // 2. Ekran ochiq paytda tizim Activity'ni bloklasa (Xiaomi/Samsung/Android 10+),
+        //    350ms dan keyin tekshirib, System Overlay orqali butun ekranni egallagan katta oynani chiqarish
+        val overlayTask = Runnable {
+            if (isRingingActive && !AlarmRingActivity.isCurrentlyVisible && canDrawOverlaysSafely()) {
+                showFullScreenOverlay(taskId, title, desc)
+            }
+        }
+        pendingOverlayRunnable = overlayTask
+        mainHandler.postDelayed(overlayTask, 350)
+
+        scheduleNextOccurrenceIfRepeating(taskId)
+    }
+
+    private fun createFullScreenIntent(
+        taskId: Long,
+        title: String,
+        desc: String,
+        ringtoneUriString: String = "",
+        vibrate: Boolean = true
+    ): Intent {
+        return Intent(this, AlarmRingActivity::class.java).apply {
             putExtra(AlarmReceiver.EXTRA_TASK_ID, taskId)
             putExtra(AlarmReceiver.EXTRA_TASK_TITLE, title)
             putExtra(AlarmReceiver.EXTRA_TASK_DESC, desc)
@@ -104,7 +187,17 @@ class AlarmService : Service() {
                     Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
                     Intent.FLAG_ACTIVITY_NO_USER_ACTION
         }
+    }
 
+    private fun buildAlarmNotification(
+        taskId: Long,
+        title: String,
+        desc: String,
+        isMuted: Boolean
+    ): Notification {
+        val channelId = createNotificationChannel()
+
+        val fullScreenIntent = createFullScreenIntent(taskId, title, desc)
         val fullScreenPendingIntent = PendingIntent.getActivity(
             this,
             taskId.toInt(),
@@ -144,56 +237,156 @@ class AlarmService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val bigTextStyle = NotificationCompat.BigTextStyle()
-            .setBigContentTitle("⏰ $title")
-            .bigText(if (desc.isNotBlank()) "$desc\n(Budilnik chalinmoqda...)" else "Vaqt keldi! Vazifani bajaring.")
+        val contentTitle = if (isMuted) "🔇 $title (Ovozi o'chirildi)" else "⏰ $title"
+        val statusLine = if (isMuted) "(Ovozi o'chirildi)" else "(Budilnik chalinmoqda...)"
+        val bodyText = if (desc.isNotBlank()) desc else "Vaqt keldi! Vazifani bajaring."
 
-        val notification = NotificationCompat.Builder(this, channelId)
+        val bigTextStyle = NotificationCompat.BigTextStyle()
+            .setBigContentTitle(contentTitle)
+            .bigText(if (desc.isNotBlank()) "$desc\n$statusLine" else bodyText)
+
+        val builder = NotificationCompat.Builder(this, channelId)
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
-            .setContentTitle("⏰ $title")
-            .setContentText(if (desc.isNotBlank()) desc else "Vaqt keldi! Vazifani bajaring.")
+            .setContentTitle(contentTitle)
+            .setContentText(bodyText)
             .setStyle(bigTextStyle)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(true)
             .setAutoCancel(false)
-            .setFullScreenIntent(fullScreenPendingIntent, true)
+            .setOnlyAlertOnce(true)
             .setContentIntent(fullScreenPendingIntent)
             .addAction(android.R.drawable.checkbox_on_background, "✅ Bajarildi", completePendingIntent)
             .addAction(android.R.drawable.ic_popup_sync, "⏳ 5 daqiqa", snoozePendingIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "❌ O'chirish", stopPendingIntent)
-            .build()
 
-        startForeground(NOTIFICATION_ID, notification)
-
-        // Telefon "Bezuk" (Ovozsiz / Vibratsiya / DND) rejimida bo'lsa ovozi chiqmasin!
-        if (shouldPlaySound()) {
-            playAlarmSound(ringtoneUriString)
-        } else {
-            Log.d("AlarmService", "Telefon ovozsiz (bezuk) rejimda — ovoz chalinmadi.")
+        if (!isMuted) {
+            builder.setFullScreenIntent(fullScreenPendingIntent, true)
         }
 
-        if (shouldVibrate(vibrate)) {
-            startVibration()
+        return builder.build()
+    }
+
+    private fun registerHardwareButtonListeners() {
+        unregisterHardwareButtonListeners()
+
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        for (stream in trackedVolumeStreams) {
+            lastObservedVolumes[stream] = audioManager.getStreamVolume(stream)
         }
 
-        // 1. Activity'ni to'g'ridan-to'g'ri ochishga harakat qilish
-        try {
-            startActivity(fullScreenIntent)
-        } catch (e: Exception) {
-            Log.e("AlarmService", "Activity to'g'ridan-to'g'ri ochilmadi: ${e.message}")
-        }
-
-        // 2. Ekran ochiq paytda tizim Activity'ni bloklasa (Xiaomi/Samsung/Android 10+),
-        //    350ms dan keyin tekshirib, System Overlay orqali butun ekranni egallagan katta oynani chiqarish
-        mainHandler.postDelayed({
-            if (!AlarmRingActivity.isCurrentlyVisible && canDrawOverlaysSafely()) {
-                showFullScreenOverlay(taskId, title, desc)
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (!isRingingActive || isAudioMuted || intent == null) return
+                when (intent.action) {
+                    Intent.ACTION_SCREEN_OFF -> {
+                        // Quvvat (Power / ekran o'chirish) tugmasi bosilganda ovozni darhol o'chirish
+                        muteAlarmAudio("Quvvat tugmasi")
+                    }
+                    ACTION_VOLUME_CHANGED -> {
+                        val streamType = intent.getIntExtra(EXTRA_VOLUME_STREAM_TYPE, -1)
+                        val newVal = intent.getIntExtra(EXTRA_VOLUME_STREAM_VALUE, -1)
+                        val prevVal = intent.getIntExtra(EXTRA_PREV_VOLUME_STREAM_VALUE, -1)
+                        if (newVal >= 0 && prevVal >= 0 && newVal < prevVal &&
+                            streamType in trackedVolumeStreams
+                        ) {
+                            muteAlarmAudio("Ovoz pasaytirish tugmasi")
+                        }
+                    }
+                }
             }
-        }, 350)
+        }
 
-        scheduleNextOccurrenceIfRepeating(taskId)
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(ACTION_VOLUME_CHANGED)
+        }
+        ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+        hardwareControlReceiver = receiver
+
+        val observer = object : ContentObserver(mainHandler) {
+            override fun onChange(selfChange: Boolean) {
+                super.onChange(selfChange)
+                if (!isRingingActive || isAudioMuted) return
+                val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                for (stream in trackedVolumeStreams) {
+                    val current = am.getStreamVolume(stream)
+                    val previous = lastObservedVolumes[stream] ?: current
+                    if (current < previous) {
+                        lastObservedVolumes[stream] = current
+                        muteAlarmAudio("Ovoz pasaytirish tugmasi")
+                        return
+                    } else if (current > previous) {
+                        lastObservedVolumes[stream] = current
+                    }
+                }
+            }
+        }
+        try {
+            contentResolver.registerContentObserver(Settings.System.CONTENT_URI, true, observer)
+            volumeContentObserver = observer
+        } catch (e: Exception) {
+            Log.w("AlarmService", "Volume observer ro'yxatdan o'tmadi: ${e.message}")
+        }
+    }
+
+    private fun unregisterHardwareButtonListeners() {
+        hardwareControlReceiver?.let {
+            try {
+                unregisterReceiver(it)
+            } catch (_: Exception) {}
+            hardwareControlReceiver = null
+        }
+        volumeContentObserver?.let {
+            try {
+                contentResolver.unregisterContentObserver(it)
+            } catch (_: Exception) {}
+            volumeContentObserver = null
+        }
+    }
+
+    private fun muteAlarmAudio(reason: String) {
+        if (!isRingingActive || isAudioMuted) return
+        isAudioMuted = true
+        Log.d("AlarmService", "Budilnik ovozi o'chirildi ($reason)")
+
+        try {
+            mediaPlayer?.stop()
+            mediaPlayer?.release()
+            mediaPlayer = null
+        } catch (e: Exception) {
+            Log.e("AlarmService", "Ovoz to'xtatish xatosi: ${e.message}")
+        }
+        vibrator?.cancel()
+
+        AlarmRingActivity.syncMutedState(true)
+
+        mainHandler.post {
+            overlayMuteBadgeView?.apply {
+                text = "🔇 Ovozi o'chirildi ($reason)"
+                setTextColor(Color.parseColor("#F59E0B"))
+            }
+            val view = overlayView
+            val params = overlayParams
+            if (view != null && params != null) {
+                params.flags = params.flags and
+                        (WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
+                                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED).inv()
+                try {
+                    windowManager?.updateViewLayout(view, params)
+                } catch (_: Exception) {}
+            }
+        }
+
+        if (currentTaskId != -1L || currentTitle.isNotBlank()) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(
+                NOTIFICATION_ID,
+                buildAlarmNotification(currentTaskId, currentTitle, currentDesc, isMuted = true)
+            )
+        }
     }
 
     private fun shouldPlaySound(): Boolean {
@@ -241,9 +434,21 @@ class AlarmService : Service() {
             val density = resources.displayMetrics.density
             fun dp(value: Int): Int = (value * density).toInt()
 
-            val root = LinearLayout(this).apply {
+            val root = object : LinearLayout(this) {
+                override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+                    if (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+                        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                            muteAlarmAudio("Ovoz pasaytirish tugmasi")
+                        }
+                        return true
+                    }
+                    return super.dispatchKeyEvent(event)
+                }
+            }.apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
+                isFocusable = true
+                isFocusableInTouchMode = true
                 setPadding(dp(24), dp(56), dp(24), dp(36))
                 background = GradientDrawable(
                     GradientDrawable.Orientation.TOP_BOTTOM,
@@ -272,9 +477,25 @@ class AlarmService : Service() {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 setTypeface(null, Typeface.BOLD)
                 gravity = Gravity.CENTER
-                setPadding(0, dp(6), 0, dp(24))
+                setPadding(0, dp(6), 0, dp(6))
             }
             root.addView(labelView)
+
+            val muteBadgeView = TextView(this).apply {
+                if (isAudioMuted) {
+                    text = "🔇 Ovozi o'chirildi"
+                    setTextColor(Color.parseColor("#F59E0B"))
+                } else {
+                    text = "🔇 Ovoz past (-) yoki Quvvat tugmasi — ovozni o'chirish"
+                    setTextColor(Color.parseColor("#94A3B8"))
+                }
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                setPadding(0, dp(2), 0, dp(18))
+            }
+            overlayMuteBadgeView = muteBadgeView
+            root.addView(muteBadgeView)
 
             // O'rta karta: Vazifa nomi va izohi
             val card = LinearLayout(this).apply {
@@ -370,34 +591,50 @@ class AlarmService : Service() {
                 WindowManager.LayoutParams.TYPE_PHONE
             }
 
+            val baseFlags = if (isAudioMuted) {
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+            } else {
+                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                        WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                        WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            }
+
             val params = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
                 layoutType,
-                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
-                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                        WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                        WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON,
+                baseFlags,
                 PixelFormat.TRANSLUCENT
             )
 
             windowManager?.addView(root, params)
             overlayView = root
+            overlayParams = params
+            root.post { root.requestFocus() }
         } catch (e: Exception) {
             Log.e("AlarmService", "Overlay ko'rsatishda xatolik: ${e.message}")
         }
     }
 
-    private fun removeFullScreenOverlay() {
-        mainHandler.post {
-            overlayView?.let { view ->
-                try {
-                    windowManager?.removeView(view)
-                } catch (e: Exception) {
-                    Log.e("AlarmService", "Overlay o'chirishda xatolik: ${e.message}")
-                }
-                overlayView = null
+    private fun removeFullScreenOverlayImmediate() {
+        overlayView?.let { view ->
+            try {
+                windowManager?.removeView(view)
+            } catch (e: Exception) {
+                Log.e("AlarmService", "Overlay o'chirishda xatolik: ${e.message}")
             }
+            overlayView = null
+            overlayParams = null
+            overlayMuteBadgeView = null
+        }
+    }
+
+    private fun removeFullScreenOverlay() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            removeFullScreenOverlayImmediate()
+        } else {
+            mainHandler.post { removeFullScreenOverlayImmediate() }
         }
     }
 
@@ -439,6 +676,11 @@ class AlarmService : Service() {
     }
 
     private fun stopAlarm() {
+        isRingingActive = false
+        pendingOverlayRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingOverlayRunnable = null
+        unregisterHardwareButtonListeners()
+
         try {
             mediaPlayer?.stop()
             mediaPlayer?.release()
@@ -449,6 +691,8 @@ class AlarmService : Service() {
         vibrator?.cancel()
         removeFullScreenOverlay()
         AlarmRingActivity.closeIfOpen()
+        isAudioMuted = false
+        AlarmRingActivity.syncMutedState(false)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -533,8 +777,20 @@ class AlarmService : Service() {
     companion object {
         const val NOTIFICATION_ID = 1001
         const val ACTION_START_ALARM = "ACTION_START_ALARM"
+        const val ACTION_MUTE_ALARM = "ACTION_MUTE_ALARM"
         const val ACTION_STOP_ALARM = "ACTION_STOP_ALARM"
         const val ACTION_SNOOZE_ALARM = "ACTION_SNOOZE_ALARM"
         const val ACTION_COMPLETE_ALARM = "ACTION_COMPLETE_ALARM"
+
+        private const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
+        private const val EXTRA_VOLUME_STREAM_TYPE = "android.media.EXTRA_VOLUME_STREAM_TYPE"
+        private const val EXTRA_VOLUME_STREAM_VALUE = "android.media.EXTRA_VOLUME_STREAM_VALUE"
+        private const val EXTRA_PREV_VOLUME_STREAM_VALUE = "android.media.EXTRA_PREV_VOLUME_STREAM_VALUE"
+
+        @Volatile
+        var isRingingActive: Boolean = false
+
+        @Volatile
+        var isAudioMuted: Boolean = false
     }
 }

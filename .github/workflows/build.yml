@@ -39,12 +39,12 @@ jobs:
         name: TaskAlarm-apk
         path: TaskAlarm.apk
 
-    - name: Release APK v4.0
+    - name: Release APK v5.0
       uses: softprops/action-gh-release@v2
       with:
-        tag_name: "v4.0"
-        name: "Vazifalar Budilnigi APK (v4.0)"
-        body: "Yangilangan v4.0: Doimiy imzo kaliti (ma'lumotlarni saqlab ustiga yangilanadi), Zaxira nusxa (Backup/Tiklash) va ilova ichidan avto-yangilash."
+        tag_name: "v5.0"
+        name: "Vazifalar Budilnigi APK (v5.0)"
+        body: "Yangilangan v5.0: Telefonning ovoz pasaytirish (-) yoki quvvat (ekran o'chirish) tugmasi bosilganda budilnik ovozi darhol o'chadi, avto-yangilanish va zaxira nusxa saqlangan."
         files: TaskAlarm.apk
         overwrite_files: true
       env:

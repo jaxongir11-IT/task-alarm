@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -18,6 +19,7 @@ import androidx.compose.material.icons.filled.Alarm
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Snooze
+import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -41,6 +43,7 @@ class AlarmRingActivity : ComponentActivity() {
     private var currentTaskId by mutableLongStateOf(-1L)
     private var currentTitle by mutableStateOf("Vazifa Vaqti Bo'ldi!")
     private var currentDesc by mutableStateOf("")
+    private var isMuted by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -49,12 +52,14 @@ class AlarmRingActivity : ComponentActivity() {
         // Ekran qulflangan hamda ochiq holatda ham yorug' va to'liq ko'rsatish
         unlockAndTurnScreenOn()
         readIntentExtras(intent)
+        applyMutedState(AlarmService.isAudioMuted)
 
         setContent {
             TaskAlarmTheme {
                 AlarmRingScreen(
                     title = currentTitle,
                     description = currentDesc,
+                    isMuted = isMuted,
                     onComplete = {
                         val serviceIntent = Intent(this, AlarmService::class.java).apply {
                             action = AlarmService.ACTION_COMPLETE_ALARM
@@ -87,11 +92,52 @@ class AlarmRingActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         readIntentExtras(intent)
+        if (!AlarmService.isAudioMuted) {
+            unlockAndTurnScreenOn()
+        }
+        applyMutedState(AlarmService.isAudioMuted)
     }
 
     override fun onResume() {
         super.onResume()
         isCurrentlyVisible = true
+        applyMutedState(AlarmService.isAudioMuted)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                triggerMuteFromVolumeKey()
+            }
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun triggerMuteFromVolumeKey() {
+        applyMutedState(true)
+        val muteIntent = Intent(this, AlarmService::class.java).apply {
+            action = AlarmService.ACTION_MUTE_ALARM
+        }
+        startService(muteIntent)
+    }
+
+    private fun applyMutedState(muted: Boolean) {
+        isMuted = muted
+        if (muted) {
+            window.clearFlags(
+                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                        WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                setTurnScreenOn(false)
+            }
+        } else {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                setTurnScreenOn(true)
+            }
+        }
     }
 
     override fun onPause() {
@@ -135,6 +181,16 @@ class AlarmRingActivity : ComponentActivity() {
         var isCurrentlyVisible: Boolean = false
         var activeInstance: WeakReference<AlarmRingActivity>? = null
 
+        fun syncMutedState(muted: Boolean) {
+            activeInstance?.get()?.let { activity ->
+                activity.runOnUiThread {
+                    try {
+                        activity.applyMutedState(muted)
+                    } catch (_: Exception) {}
+                }
+            }
+        }
+
         fun closeIfOpen() {
             activeInstance?.get()?.runOnUiThread {
                 try {
@@ -149,6 +205,7 @@ class AlarmRingActivity : ComponentActivity() {
 fun AlarmRingScreen(
     title: String,
     description: String,
+    isMuted: Boolean,
     onComplete: () -> Unit,
     onSnooze: () -> Unit,
     onDismiss: () -> Unit
@@ -158,7 +215,7 @@ fun AlarmRingScreen(
     }
 
     val infiniteTransition = rememberInfiniteTransition(label = "pulse")
-    val pulseScale by infiniteTransition.animateFloat(
+    val rawPulseScale by infiniteTransition.animateFloat(
         initialValue = 1f,
         targetValue = 1.15f,
         animationSpec = infiniteRepeatable(
@@ -167,6 +224,7 @@ fun AlarmRingScreen(
         ),
         label = "scale"
     )
+    val pulseScale = if (isMuted) 1f else rawPulseScale
 
     Box(
         modifier = Modifier
@@ -195,13 +253,16 @@ fun AlarmRingScreen(
                     modifier = Modifier
                         .size(120.dp)
                         .scale(pulseScale)
-                        .background(PrimaryIndigo.copy(alpha = 0.28f), CircleShape),
+                        .background(
+                            if (isMuted) AccentOrange.copy(alpha = 0.2f) else PrimaryIndigo.copy(alpha = 0.28f),
+                            CircleShape
+                        ),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Alarm,
+                        imageVector = if (isMuted) Icons.Default.VolumeOff else Icons.Default.Alarm,
                         contentDescription = "Budilnik",
-                        tint = Color.White,
+                        tint = if (isMuted) AccentOrange else Color.White,
                         modifier = Modifier.size(64.dp)
                     )
                 }
@@ -215,6 +276,22 @@ fun AlarmRingScreen(
                     color = Color.White,
                     letterSpacing = 2.sp
                 )
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (isMuted) AccentOrange.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.08f)
+                ) {
+                    Text(
+                        text = if (isMuted) "🔇 Ovozi o'chirildi" else "🔇 Ovoz past (-) yoki Quvvat tugmasi — ovozni o'chirish",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (isMuted) AccentOrange else Color.White.copy(alpha = 0.78f),
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                    )
+                }
             }
 
             // O'rta qism: Vazifa nomi va Izohi yirik harflarda
